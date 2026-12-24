@@ -666,10 +666,11 @@ pub struct SendOptions {
     /// Override the auto-generated message ID.
     /// Useful for resending a failed message with the same ID or idempotency.
     pub message_id: Option<crate::MessageId>,
-    /// Extra XML child nodes on the message stanza. A node the send already
-    /// derives from the message content — `<biz>`, and `<bot>` on a DM payment
-    /// flow — is refused with [`SendError::InvalidRequest`] rather than stacked
-    /// next to the derived one, which the receiving client renders as nothing.
+    /// Extra XML child nodes on the message stanza. A `<biz>` here replaces the
+    /// one the send derives from the message content; it is never stacked next
+    /// to it, which the receiving client renders as nothing. A `<bot>` next to
+    /// the one derived for a DM payment flow is refused with
+    /// [`SendError::InvalidRequest`].
     pub extra_stanza_nodes: Vec<Node>,
     /// Ephemeral duration in seconds. Sets `contextInfo.expiration` on the
     /// message (WA Web `EProtoGenerator.js:183` parity).
@@ -1591,7 +1592,7 @@ fn extract_interactive_message(msg: &wa::Message) -> Option<&wa::message::Intera
     msg.get_base_message().interactive_message.as_option()
 }
 
-/// Refuse a caller node that repeats one this send already derives.
+/// Refuse a caller `<bot>` that repeats the one this send already derives.
 ///
 /// A `<message>` carries at most one `<biz>` and one `<bot>`: WA Web's outgoing
 /// builders declare both non-repeating and its message parser reads them with a
@@ -1625,6 +1626,9 @@ fn build_extra_stanza_nodes(
     biz: Option<Node>,
     user_nodes: Vec<Node>,
 ) -> Result<Vec<Node>, SendError> {
+    // A caller that knows the shape its button needs replaces the derived one:
+    // `send_location` only renders with its own literal flow name.
+    let biz = biz.filter(|_| !user_nodes.iter().any(|node| node.tag == "biz"));
     if inferred_meta.is_none() && biz.is_none() {
         return Ok(user_nodes);
     }
@@ -1637,7 +1641,6 @@ fn build_extra_stanza_nodes(
             .as_ref()
             .is_some_and(|node| node.attrs().optional_string("native_flow_name").is_some());
     if biz.is_some() {
-        reject_duplicate_extra_stanza_node("biz", &user_nodes)?;
         if bot_emitted {
             reject_duplicate_extra_stanza_node("bot", &user_nodes)?;
         }
@@ -12201,38 +12204,25 @@ mod tests {
                 .expect_err("caller node duplicating a derived one must be refused")
         }
 
-        /// A caller that hands us its own `<biz>` next to the one we derive
-        /// used to get both on the wire, and the button rendered nowhere.
+        /// A caller's own `<biz>` replaces the derived one, and the `<bot>`
+        /// that only accompanies the derived payment form goes with it.
         #[test]
-        fn caller_biz_next_to_derived_biz_is_refused() {
+        fn caller_biz_replaces_the_derived_one() {
             for to in ["120363000000000001@g.us", "5511999999999@s.whatsapp.net"] {
-                let error = conflict(
-                    to,
-                    vec![
-                        NodeBuilder::new("biz")
-                            .attr("native_flow_name", "payment_info")
-                            .build(),
-                    ],
+                let nodes = assemble(
+                    &jid(to),
+                    None,
+                    Some(payment_biz()),
+                    vec![NodeBuilder::new("biz").attr("campaign_id", "x").build()],
                 );
-                assert!(matches!(error, SendError::InvalidRequest(_)), "{to}");
-                assert!(error.to_string().contains("<biz>"), "{to}: {error}");
+                assert_eq!(nodes.len(), 1, "{to}");
+                assert_eq!(nodes[0].tag, "biz", "{to}");
+                assert_eq!(
+                    nodes[0].attrs().optional_string("campaign_id").as_deref(),
+                    Some("x"),
+                    "{to}"
+                );
             }
-        }
-
-        /// A caller asking for a different flow name than the button implies is
-        /// the same conflict: we cannot tell which one the server honours, so
-        /// the send is refused rather than picking a winner.
-        #[test]
-        fn caller_biz_with_a_diverging_flow_name_is_refused() {
-            let error = conflict(
-                "120363000000000001@g.us",
-                vec![
-                    NodeBuilder::new("biz")
-                        .attr("native_flow_name", "review_and_pay")
-                        .build(),
-                ],
-            );
-            assert!(error.to_string().contains("<biz>"), "{error}");
         }
 
         /// DM: the derived `<bot biz_bot="1"/>` collides the same way.
